@@ -1,0 +1,508 @@
+-- Driving Empire AutoFarm | Built by @Pwickle
+
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+
+-- =============================================
+--              SERVICES
+-- =============================================
+local Players             = game:GetService("Players")
+local RunService          = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local LocalPlayer         = Players.LocalPlayer
+
+-- =============================================
+--              KEY SYSTEM
+-- =============================================
+local OWNER_KEY = "pwickle-owner-9x2k"
+local OWNER_ID  = 9037464380
+
+local function GenerateUserKey(userId)
+    local seed = (userId * 2654435761) % (2^32)
+    return "DE-" .. string.format("%08X", seed)
+end
+
+local userKey   = GenerateUserKey(LocalPlayer.UserId)
+local validKeys = (LocalPlayer.UserId == OWNER_ID)
+    and {OWNER_KEY, userKey}
+     or {userKey}
+
+-- =============================================
+--              RAYFIELD WINDOW
+-- =============================================
+local Window = Rayfield:CreateWindow({
+    Name = "Driving Empire AutoFarm",
+    Icon = 0,
+    LoadingTitle = "Driving Empire AutoFarm",
+    LoadingSubtitle = "Built by @Pwickle",
+    Theme = "Default",
+    DisableRayfieldPrompts = true,
+    DisableBuildWarnings = false,
+    ConfigurationSaving = {
+        Enabled = true,
+        FolderName = "ATMAutofarm",
+        FileName = "Config"
+    },
+    KeySystem = true,
+    KeySettings = {
+        Title = "Driving Empire AutoFarm",
+        Subtitle = "Panel Access",
+        Note = "Your Key: " .. userKey,
+        FileName = "ATMAutofarmKey",
+        SaveKey = true,
+        GrabKeyFromSite = false,
+        Key = validKeys
+    }
+})
+
+-- Override the default "key saved" notification
+task.delay(0.5, function()
+    Rayfield:Notify({
+        Title   = "Driving Empire AutoFarm",
+        Content = "Script Made By @Pwickle And @Juno",
+        Duration = 5,
+        Image   = 4483362458,
+    })
+end)
+
+-- =============================================
+--              CONFIG
+-- =============================================
+local Config = {
+    ATMModelName       = "ATM",
+    CashoutPadName     = "WIP",
+    PoliceTeamName     = "Outlaw",
+    CopDetectionRadius = 200,
+    SafeHidePartName   = "BrokenATM",
+    CashoutPadPosition = Vector3.new(0, 0, 0),
+    EHoldDuration      = 6,
+    PromptWaitTimeout  = 0.5,
+}
+
+local function GetCurrentMoney()
+    local ok, val = pcall(function() return LocalPlayer.leaderstats.Cash.Value end)
+    return ok and val or 0
+end
+
+-- =============================================
+--              STATE
+-- =============================================
+local State = {
+    AutoRob      = false,
+    AutoCashout  = false,
+    AutoEvade    = false,
+    CashoutAt    = 500000,
+    IsEvading    = false,
+    IsCashingOut = false,
+    TotalRobbed  = 0,
+}
+
+-- =============================================
+--              HELPERS
+-- =============================================
+
+local function GetCharacter() return LocalPlayer.Character end
+
+local function GetHRP()
+    local c = GetCharacter()
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+-- TP: gets the ATM's own facing CFrame and places character directly in front of it
+local function TeleportTo(pos, atmModel)
+    local hrp = GetHRP()
+    if not hrp then return end
+    local char = GetCharacter()
+
+    -- Get the ATM's facing direction from its CFrame
+    local atmCFrame = nil
+    if atmModel then
+        if atmModel:IsA("Model") and atmModel.PrimaryPart then
+            atmCFrame = atmModel.PrimaryPart.CFrame
+        elseif atmModel:IsA("BasePart") then
+            atmCFrame = atmModel.CFrame
+        else
+            -- Walk descendants to find a named part like "ATMFront" or just the first BasePart
+            for _, v in ipairs(atmModel:GetDescendants()) do
+                if v:IsA("BasePart") then
+                    atmCFrame = v.CFrame
+                    break
+                end
+            end
+        end
+    end
+
+    local landPos
+    if atmCFrame then
+        -- Place 2.5 studs in front of the ATM using its own LookVector
+        local frontPos = atmCFrame.Position + (atmCFrame.LookVector * 2.5)
+
+        -- Raycast down from front position to find ground Y, excluding char and ATM
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local excluded = {}
+        if char then table.insert(excluded, char) end
+        if atmModel then table.insert(excluded, atmModel) end
+        params.FilterDescendantsInstances = excluded
+
+        local origin = Vector3.new(frontPos.X, pos.Y + 15, frontPos.Z)
+        local result = workspace:Raycast(origin, Vector3.new(0, -80, 0), params)
+        local groundY = result and (result.Position.Y + 3) or (pos.Y + 3)
+        landPos = Vector3.new(frontPos.X, groundY, frontPos.Z)
+    else
+        -- Fallback: just place above ATM center if no CFrame found
+        landPos = Vector3.new(pos.X, pos.Y + 3, pos.Z)
+    end
+
+    -- Face the ATM center from landing position
+    hrp.CFrame = CFrame.new(landPos, Vector3.new(pos.X, landPos.Y, pos.Z))
+end
+
+local function GetATMPosition(atm)
+    if atm:IsA("Model") then
+        if atm.PrimaryPart then return atm.PrimaryPart.Position end
+        local cf, _ = atm:GetBoundingBox()
+        return cf.Position
+    elseif atm:IsA("BasePart") then
+        return atm.Position
+    end
+    return nil
+end
+
+local function GetAllATMs()
+    local seen, atms = {}, {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if not seen[obj] and obj.Name == Config.ATMModelName and (obj:IsA("Model") or obj:IsA("BasePart")) then
+            seen[obj] = true
+            -- ATMElectricArc is a DIRECT child of ATM — only present on unrobbed ATMs
+            -- Path: workspace.Game.Jobs.CriminalATMSpawners.CriminalATMSpawner.CriminalATM.ATM.ATMElectricArc
+            if obj:FindFirstChild("ATMElectricArc") then
+                local pos = GetATMPosition(obj)
+                if pos then table.insert(atms, obj) end
+            end
+        end
+    end
+    return atms
+end
+
+-- Only returns true if "bust" text is found inside an ENABLED GUI
+local function ATMBustVisible(atm)
+    local function scanRoot(root)
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+                if obj.Text:lower():find("bust") and obj.Visible then
+                    local p = obj.Parent
+                    while p do
+                        if p:IsA("BillboardGui") or p:IsA("ScreenGui") or p:IsA("SurfaceGui") then
+                            if p.Enabled then return true end
+                            break
+                        end
+                        p = p.Parent
+                    end
+                end
+            end
+        end
+        return false
+    end
+    if atm and scanRoot(atm) then return true end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg and scanRoot(pg) then return true end
+    return false
+end
+
+-- Jitter and wait for bust GUI
+-- Returns true when found, false after timeout
+local function WaitForATMBust(atm)
+    local hrp = GetHRP()
+    if not hrp then return false end
+
+    if ATMBustVisible(atm) then return true end
+
+    local deadline = tick() + Config.PromptWaitTimeout
+    local base = hrp.CFrame
+    local flip = false
+
+    while tick() < deadline do
+        flip = not flip
+        hrp.CFrame = base * CFrame.new(flip and 0.4 or -0.4, 0, 0)
+        task.wait(0.05)
+        if ATMBustVisible(atm) then
+            hrp.CFrame = base
+            return true
+        end
+    end
+    return false
+end
+
+-- Hold E using a Heartbeat connection that fires independently of the main thread
+-- This cannot be interrupted by task scheduling or yielding elsewhere
+local function HoldEFully()
+    local duration = Config.EHoldDuration
+    local start    = tick()
+    local done     = false
+    local conn
+
+    conn = RunService.Heartbeat:Connect(function()
+        if tick() - start >= duration then
+            if not done then
+                done = true
+                conn:Disconnect()
+                pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
+                pcall(function() keyrelease(0x45) end)
+                pcall(function() keyup("e") end)
+            end
+            return
+        end
+        pcall(function() VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game) end)
+        pcall(function() keypress(0x45) end)
+        pcall(function() keydown("e") end)
+    end)
+
+    -- Block main thread for full duration + small buffer
+    task.wait(duration + 0.2)
+    if not done then
+        done = true
+        pcall(function() conn:Disconnect() end)
+        pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
+        pcall(function() keyrelease(0x45) end)
+        pcall(function() keyup("e") end)
+    end
+    task.wait(0.3)
+end
+
+local function IsPoliceNearby()
+    local hrp = GetHRP()
+    if not hrp then return false end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local team = player.Team
+            if team and team.Name == Config.PoliceTeamName then
+                local char = player.Character
+                if char then
+                    local pHRP = char:FindFirstChild("HumanoidRootPart")
+                    if pHRP and (hrp.Position - pHRP.Position).Magnitude <= Config.CopDetectionRadius then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Check if an NPC or bot is already occupying this ATM
+-- Looks for any NPC Humanoid within 5 studs of the ATM center
+local function IsATMOccupied(atmPos)
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        -- Check for Humanoid (NPCs and player bots both have one)
+        if obj:IsA("Humanoid") then
+            local parent = obj.Parent
+            if parent and parent ~= LocalPlayer.Character then
+                local npcHRP = parent:FindFirstChild("HumanoidRootPart")
+                if npcHRP then
+                    local dist = (npcHRP.Position - atmPos).Magnitude
+                    if dist < 5 then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function GetHideSpot()
+    local hrp = GetHRP()
+    if not hrp then return nil end
+    local best, bestDist = nil, math.huge
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj.Name == Config.SafeHidePartName and obj:IsA("BasePart") then
+            local dist = (hrp.Position - obj.Position).Magnitude
+            if dist < bestDist then bestDist = dist; best = obj end
+        end
+    end
+    return best
+end
+
+local function GetCashoutPosition()
+    local pad = workspace:FindFirstChild(Config.CashoutPadName, true)
+    if pad and pad:IsA("BasePart") then return pad.Position + Vector3.new(0, 3, 0) end
+    return Config.CashoutPadPosition
+end
+
+-- =============================================
+--              MAIN FARM LOOP
+-- =============================================
+local farmLoop = nil
+
+local function StartFarmLoop()
+    if farmLoop then return end
+    farmLoop = task.spawn(function()
+        while State.AutoRob do
+            task.wait(0.05)
+
+            -- EVADE
+            if State.AutoEvade and IsPoliceNearby() then
+                State.IsEvading = true
+                local hide = GetHideSpot()
+                if hide then
+                    local hrp = GetHRP()
+                    if hrp then hrp.CFrame = CFrame.new(hide.Position + Vector3.new(0, 3, 0)) end
+                end
+                repeat task.wait(2) until not IsPoliceNearby() or not State.AutoRob
+                State.IsEvading = false
+                task.wait(0.5)
+                continue
+            end
+
+            -- CASHOUT
+            if State.AutoCashout and GetCurrentMoney() >= State.CashoutAt then
+                State.IsCashingOut = true
+                TeleportTo(GetCashoutPosition())
+                task.wait(2)
+                State.IsCashingOut = false
+                task.wait(0.5)
+                continue
+            end
+
+            local atms = GetAllATMs()
+            if #atms == 0 then task.wait(3) continue end
+
+            for _, atm in ipairs(atms) do
+                if not State.AutoRob then break end
+                if not atm or not atm.Parent then continue end
+
+                local atmPos = GetATMPosition(atm)
+                if not atmPos then continue end
+
+                -- Skip if an NPC/bot is already robbing this ATM
+                if IsATMOccupied(atmPos) then continue end
+
+                -- TP to ATM — passes ATM model so raycast excludes it
+                TeleportTo(atmPos, atm)
+                task.wait(0.3)
+
+                -- Wait for ATM Bust GUI using actual landed position
+                local found = WaitForATMBust(atm)
+
+                if found then
+                    -- Snap HRP to current position (already there) then hold E
+                    local hrp = GetHRP()
+                    if hrp then hrp.CFrame = hrp.CFrame end
+                    task.wait(0.15)
+                    HoldEFully()
+                    State.TotalRobbed += 1
+                end
+            end
+
+            task.wait(0.2)
+        end
+        farmLoop = nil
+    end)
+end
+
+local function StopFarmLoop()
+    State.AutoRob      = false
+    State.IsEvading    = false
+    State.IsCashingOut = false
+    if farmLoop then task.cancel(farmLoop); farmLoop = nil end
+    pcall(function() VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
+    pcall(function() keyrelease(0x45) end)
+end
+
+-- =============================================
+--              RAYFIELD GUI
+-- =============================================
+
+local RobTab = Window:CreateTab("Auto Rob", 4483362458)
+RobTab:CreateSection("ATM Auto Robbing")
+RobTab:CreateToggle({
+    Name         = "Auto Rob ATMs",
+    CurrentValue = false,
+    Flag         = "AutoRob",
+    Callback     = function(val)
+        State.AutoRob = val
+        if val then StartFarmLoop() else StopFarmLoop() end
+    end
+})
+RobTab:CreateLabel("TPs to every ATM. Waits for ATM Bust GUI.")
+RobTab:CreateLabel("Holds E for full duration once detected.")
+
+local CashoutTab = Window:CreateTab("Cashout", 4483362458)
+CashoutTab:CreateSection("Auto Cashout")
+CashoutTab:CreateToggle({
+    Name         = "Auto Cashout",
+    CurrentValue = false,
+    Flag         = "AutoCashout",
+    Callback     = function(val) State.AutoCashout = val end
+})
+CashoutTab:CreateLabel("Teleports to cashout pad once threshold is hit.")
+CashoutTab:CreateDivider()
+CashoutTab:CreateSlider({
+    Name         = "Cashout Threshold ($)",
+    Range        = {1000, 1000000},
+    Increment    = 1000,
+    Suffix       = "$",
+    CurrentValue = 500000,
+    Flag         = "CashoutThreshold",
+    Callback     = function(val) State.CashoutAt = val end
+})
+CashoutTab:CreateLabel("Max: $1,000,000 | Step: $1,000")
+
+local EvadeTab = Window:CreateTab("Auto Evade", 4483362458)
+EvadeTab:CreateSection("Police Detection")
+EvadeTab:CreateToggle({
+    Name         = "Auto Evade Cops",
+    CurrentValue = false,
+    Flag         = "AutoEvade",
+    Callback     = function(val) State.AutoEvade = val end
+})
+EvadeTab:CreateLabel("Hides at a Broken ATM when an Outlaw\ncop enters range. Resumes after they leave.")
+EvadeTab:CreateDivider()
+EvadeTab:CreateSlider({
+    Name         = "Detection Radius (studs)",
+    Range        = {50, 200},
+    Increment    = 10,
+    Suffix       = " studs",
+    CurrentValue = 200,
+    Flag         = "EvadeRadius",
+    Callback     = function(val) Config.CopDetectionRadius = val end
+})
+
+local InfoTab = Window:CreateTab("Info", 4483362458)
+InfoTab:CreateSection("Current Config")
+InfoTab:CreateLabel("ATM Name: ATM")
+InfoTab:CreateLabel("Police Team: Outlaw")
+InfoTab:CreateLabel("Money Stat: leaderstats.Cash")
+InfoTab:CreateDivider()
+InfoTab:CreateLabel("Autofarm Built By @Pwickle")
+
+local CloseTab = Window:CreateTab("Close", 4483362458)
+CloseTab:CreateSection("Close Script")
+CloseTab:CreateLabel("Stops the autofarm and destroys the GUI.")
+CloseTab:CreateDivider()
+CloseTab:CreateButton({
+    Name     = "Close Script",
+    Callback = function()
+        StopFarmLoop()
+        task.wait(0.3)
+        Rayfield:Destroy()
+    end
+})
+
+-- =============================================
+--         CHARACTER RESPAWN HANDLER
+-- =============================================
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(2)
+    if State.AutoRob and not farmLoop then StartFarmLoop() end
+end)
+
+-- =============================================
+--                 INIT
+-- =============================================
+Rayfield:Notify({
+    Title   = "Driving Empire AutoFarm",
+    Content = "Script Made By @Pwickle And @Juno",
+    Duration = 5,
+    Image   = 4483362458,
+})
